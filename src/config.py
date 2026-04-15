@@ -79,7 +79,9 @@ class Settings(BaseSettings):
     }
     
     class Config:
-        env_file = ".env"
+        # Resolve .env from project root so values load even when server is
+        # launched from a different working directory.
+        env_file = str(Path(__file__).resolve().parents[1] / ".env")
         case_sensitive = True
 
 

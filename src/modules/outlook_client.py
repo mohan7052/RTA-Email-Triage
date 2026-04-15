@@ -155,7 +155,12 @@ class OutlookGraphClient:
                 logger.info("Device code flow started")
                 return payload
 
-    async def complete_device_code_flow(self, timeout_seconds: int = 180) -> Dict[str, Any]:
+    async def complete_device_code_flow(
+        self,
+        timeout_seconds: int = 180,
+        client_secret_override: Optional[str] = None,
+        client_id_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Poll token endpoint until device-code login completes or times out.
         """
@@ -167,16 +172,24 @@ class OutlookGraphClient:
         deadline = datetime.now().timestamp() + timeout_seconds
         token_url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token"
 
+        client_id_to_use = client_id_override or self.client_id
+        client_secret_to_use = client_secret_override if client_secret_override is not None else self.client_secret
+
+        if not client_id_to_use:
+            raise ValueError("Client ID is required for device code completion")
+
         while datetime.now().timestamp() < deadline:
             post_data = {
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                "client_id": self.client_id,
+                "client_id": client_id_to_use,
                 "device_code": device_code,
             }
 
             # For confidential clients, include secret if available.
-            if self.client_secret:
-                post_data["client_secret"] = self.client_secret
+            if client_secret_to_use:
+                post_data["client_secret"] = client_secret_to_use
+
+            logger.info("Device token poll request prepared (has_client_secret=%s)", bool(client_secret_to_use))
 
             async with aiohttp.ClientSession() as session:
                 async with session.post(token_url, data=post_data) as response:
@@ -306,6 +319,24 @@ class OutlookGraphClient:
         except Exception as e:
             logger.error(f"Error fetching emails: {str(e)}")
             raise
+
+    async def get_current_user_profile(self) -> Dict[str, Any]:
+        """Return the signed-in Microsoft profile tied to current access token."""
+        await self._ensure_token_valid()
+
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+        }
+        url = f"{self.GRAPH_API_BASE}/me?$select=id,displayName,mail,userPrincipalName"
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers) as response:
+                if response.status != 200:
+                    error_text = await response.text()
+                    logger.error(f"Failed to get current user profile: {error_text}")
+                    raise Exception(f"Failed to get current user profile: {error_text}")
+                return await response.json()
     
     async def fetch_emails_paginated(self,
                                     unread_only: bool = True,

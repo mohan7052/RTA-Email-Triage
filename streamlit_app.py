@@ -442,6 +442,26 @@ def _render_trace(trace: Dict[str, Any]):
         st.write(f"**Reason:** {result.get('decision_reason') or decision.get('reason') or 'Not available'}")
         st.write("**Email Summary**")
         st.write(summary.get("summary") or "No summary generated.")
+
+        breakdown = summary.get("breakdown") or {}
+        if breakdown:
+            st.write("**Email Breakdown**")
+            st.write(f"**Customer Intent:** {breakdown.get('customer_intent') or 'Not available'}")
+            asks = breakdown.get("customer_asks") or []
+            if asks:
+                st.write("**Customer Ask(s):**")
+                for ask in asks:
+                    st.write(f"- {ask}")
+
+            entities = breakdown.get("identified_entities") or {}
+            if entities:
+                st.write("**Detected Entities:**")
+                for key, value in entities.items():
+                    st.write(f"- {key.replace('_', ' ').title()}: {value}")
+
+            missing_info = breakdown.get("missing_information") or []
+            if missing_info:
+                st.write(f"**Still Missing:** {', '.join(missing_info)}")
         bullets = summary.get("bullet_points") or result.get("bullet_points") or []
         for point in bullets:
             st.write(f"- {point}")
@@ -570,6 +590,15 @@ with st.sidebar:
             status = _api_get("/outlook/status")
             if status.get("authenticated"):
                 st.success("Outlook is authenticated")
+                try:
+                    whoami = _api_get("/outlook/whoami")
+                    mailbox = whoami.get("mailbox")
+                    if mailbox:
+                        st.info(f"Connected mailbox: {mailbox}")
+                    else:
+                        st.info("Connected mailbox: (mailbox not exposed by Graph profile)")
+                except Exception as whoami_exc:
+                    st.caption(f"Could not resolve mailbox identity: {whoami_exc}")
             elif status.get("initialized"):
                 st.warning("Outlook client initialized but not authenticated")
             else:
@@ -578,8 +607,8 @@ with st.sidebar:
         except Exception as exc:
             st.error(f"Status check failed: {exc}")
 
-    st.subheader("Device Code Login (Recommended)")
-    st.caption("No redirect URI setup needed. Enter credentials below then follow the on-screen steps.")
+    st.subheader("Device Code Login (Optional)")
+    st.caption("Use only if Azure app has 'Mobile and desktop applications' platform and 'Allow public client flows' enabled.")
     client_id = st.text_input("Azure Client ID", "", key="dc_client_id")
     client_secret = st.text_input("Azure Client Secret", "", type="password", key="dc_client_secret")
 
@@ -605,14 +634,14 @@ with st.sidebar:
         st.code(user_code, language=None)
         st.caption(dc_state.get("message", ""))
 
-    if st.button("Complete Device Login", use_container_width=True):
+    if st.button("Complete Device Login", use_container_width=True, disabled=not bool(dc_state)):
         try:
-            complete_params = {"timeout_seconds": 240}
+            params = {"timeout_seconds": 240}
             if client_id:
-                complete_params["client_id"] = client_id
+                params["client_id"] = client_id
             if client_secret:
-                complete_params["client_secret"] = client_secret
-            _ = _api_post("/auth/outlook/device/complete", params=complete_params)
+                params["client_secret"] = client_secret
+            _ = _api_post("/auth/outlook/device/complete", params=params)
             st.success("Device login successful. Outlook is now connected.")
             st.session_state["device_login"] = None
         except Exception as exc:
@@ -625,7 +654,7 @@ with st.sidebar:
         except Exception as exc:
             st.error(f"Inbox test failed: {exc}")
 
-    with st.expander("Browser OAuth (requires redirect URI registered in Azure Portal)"):
+    with st.expander("Browser OAuth (Recommended)", expanded=True):
         redirect_uri = st.text_input("Redirect URI", "http://localhost:8000/api/triage/auth/outlook/callback")
         st.caption("Register this URI in Azure Portal → App Registrations → Authentication before using.")
 
@@ -703,7 +732,16 @@ with left:
 
                 if status:
                     inbox = _api_get("/outlook/fetch-emails", params={"unread_only": unread_only, "limit": limit})
-                    st.session_state["inbox_data"] = inbox.get("emails", [])
+                    emails = inbox.get("emails", [])
+
+                    # If unread-only returns nothing, retry once with all messages.
+                    if unread_only and not emails:
+                        inbox_all = _api_get("/outlook/fetch-emails", params={"unread_only": False, "limit": limit})
+                        emails = inbox_all.get("emails", [])
+                        if emails:
+                            st.info("No unread emails found. Showing recent read emails instead.")
+
+                    st.session_state["inbox_data"] = emails
             except Exception as exc:
                 st.error(f"Failed to load Outlook inbox: {exc}")
                 st.session_state["inbox_data"] = []

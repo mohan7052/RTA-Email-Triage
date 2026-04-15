@@ -5,7 +5,7 @@ Handles HTML to text conversion, cleaning, normalization
 
 import re
 import html
-from typing import Tuple
+from typing import Tuple, Dict, List, Optional
 from bs4 import BeautifulSoup
 import html2text
 from src.models import RawEmail, PreprocessedEmail
@@ -15,6 +15,24 @@ logger = get_logger("preprocessing")
 
 
 class EmailPreprocessor:
+        FIELD_ALIASES = {
+            "customer_name": [
+                "name", "customer name", "investor name", "applicant name"
+            ],
+            "folio_number": [
+                "folio", "folio no", "folio number", "folio id"
+            ],
+            "transaction_id": [
+                "transaction id", "transaction no", "transaction number", "reference", "reference id", "utr", "arn"
+            ],
+            "account_number": [
+                "account no", "account number", "bank account", "a/c no", "acct no"
+            ],
+            "phone_number": [
+                "phone", "phone number", "mobile", "mobile number", "contact number"
+            ],
+        }
+
     """Handles email cleaning and preprocessing"""
     
     # Common signature patterns
@@ -173,32 +191,106 @@ class EmailPreprocessor:
         Returns:
             Dictionary with phone, email, account numbers
         """
-        info = {}
+        info: Dict[str, str] = {}
+
+        # First pass: explicit key-value extraction from free-form content.
+        kv_info = self._extract_key_value_fields(text)
+        info.update({k: v for k, v in kv_info.items() if v})
         
         # Phone patterns (Indian format examples)
         phone_patterns = [
             r'\+?91\s*[-\s]?\d{10}',  # +91 or 91
             r'\b\d{10}\b',  # 10 digit number
             r'\b\d{3}[-\s]\d{3}[-\s]\d{4}\b',  # XXX-XXX-XXXX
+            r'\b\d{5}[\s-]?\d{5}\b',  # 5-5 split
         ]
         
         for pattern in phone_patterns:
             matches = re.findall(pattern, text)
             if matches:
-                info['phone_number'] = matches[0]
+                info['phone_number'] = self._normalize_phone(matches[0])
                 break
         
         # Folio pattern (common in Indian RTA)
-        folio_match = re.search(r'(?:Folio|folio|FOLIO)\s*(?:No\.?|Number)?\s*:?\s*([A-Za-z0-9]+)', text)
+        folio_match = re.search(r'(?:Folio|folio|FOLIO)\s*(?:No\.?|Number)?\s*:?\s*([A-Za-z0-9\-/]{4,})', text)
         if folio_match:
             info['folio_number'] = folio_match.group(1)
         
         # Transaction ID (common patterns)
-        tx_match = re.search(r'(?:Transaction|Ref)\s*(?:ID|No\.?|Number)?\s*:?\s*([A-Za-z0-9\-]+)', text)
+        tx_match = re.search(r'(?:Transaction|Ref|Reference|UTR|ARN)\s*(?:ID|No\.?|Number)?\s*:?\s*([A-Za-z0-9\-\/]{5,})', text)
         if tx_match:
             info['transaction_id'] = tx_match.group(1)
+
+        # Account number pattern
+        acc_match = re.search(r'(?:Account|A/c|Acct)\s*(?:No\.?|Number)?\s*:?\s*([0-9]{8,18})', text, re.IGNORECASE)
+        if acc_match:
+            info['account_number'] = acc_match.group(1)
+
+        # Customer name pattern
+        name_patterns = [
+            r'\bmy name is\s+([A-Za-z][A-Za-z\s\.]{2,40})',
+            r'\bi am\s+([A-Za-z][A-Za-z\s\.]{2,40})',
+            r'\bthis is\s+([A-Za-z][A-Za-z\s\.]{2,40})',
+        ]
+        for pat in name_patterns:
+            name_match = re.search(pat, text, re.IGNORECASE)
+            if name_match:
+                info['customer_name'] = ' '.join(name_match.group(1).strip().split())
+                break
+
+        # Final normalization/safety cleanup.
+        for key, value in list(info.items()):
+            if not value:
+                continue
+            cleaned = self._clean_value(key, value)
+            if cleaned:
+                info[key] = cleaned
+            else:
+                info.pop(key, None)
         
         return info
+
+    def _extract_key_value_fields(self, text: str) -> Dict[str, str]:
+        """Extract fields from dynamic 'key: value' or 'key is value' fragments."""
+        info: Dict[str, str] = {}
+        normalized = " ".join((text or "").split())
+
+        for field, aliases in self.FIELD_ALIASES.items():
+            alias_regex = "|".join(re.escape(alias) for alias in aliases)
+            pattern = (
+                rf"(?:\\b(?:{alias_regex})\\b)"
+                rf"\\s*(?::|=|\\-|is)?\\s*"
+                rf"([A-Za-z0-9@._/\\-+ ]{{2,60}}?)"
+                rf"(?=\\s(?:and|for|regarding|about|please|kindly|thanks|regards)\\b|[,;]|$)"
+            )
+            match = re.search(pattern, normalized, re.IGNORECASE)
+            if match:
+                info[field] = match.group(1).strip()
+
+        return info
+
+    def _normalize_phone(self, value: str) -> str:
+        digits = re.sub(r"\\D", "", value or "")
+        if digits.startswith("91") and len(digits) > 10:
+            digits = digits[-10:]
+        if len(digits) >= 10:
+            return digits[-10:]
+        return value.strip()
+
+    def _clean_value(self, field: str, value: str) -> Optional[str]:
+        value = " ".join((value or "").strip().split())
+        value = value.strip(".,;:-")
+        if not value:
+            return None
+
+        if field == "phone_number":
+            return self._normalize_phone(value)
+        if field == "customer_name":
+            # Guard against overly long capture from noisy body text.
+            return " ".join(value.split()[:4]).title()
+        if field in ["folio_number", "transaction_id", "account_number"]:
+            return value[:30]
+        return value
 
 
 # Global preprocessor instance

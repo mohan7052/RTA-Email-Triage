@@ -3,12 +3,14 @@ Main triage orchestrator - coordinates all modules
 """
 
 import time
+import re
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 from src.models import (
     RawEmail, PreprocessedEmail, TriageResult, QueryTypeEnum,
     ClassificationResult, ExtractionResult, SummarizationResult,
-    ComplianceCheckResult, GeneratedResponse, TriageDecision, UrgencyEnum
+    ComplianceCheckResult, GeneratedResponse, TriageDecision, UrgencyEnum,
+    ExtractedFields
 )
 from src.modules.preprocessing import preprocessor
 from src.modules.llm import llm_service
@@ -166,10 +168,17 @@ class TriageOrchestrator:
             }
 
             summary_result = self._summarize_email(preprocessed)
+            business_breakdown = self._build_business_breakdown(
+                preprocessed,
+                classification_result,
+                extraction_result,
+                summary_result,
+            )
             trace["stages"]["summarization"] = {
                 "summary": summary_result.summary,
                 "bullet_points": summary_result.bullet_points,
-                "key_terms": summary_result.key_terms
+                "key_terms": summary_result.key_terms,
+                "breakdown": business_breakdown,
             }
 
             compliance_docs = self.rag.retrieve_context(preprocessed.body)
@@ -284,8 +293,12 @@ class TriageOrchestrator:
         """Extract fields using LLM"""
         try:
             result = self.llm.extract_fields(email.subject, email.body)
-            
-            from src.models import ExtractedFields
+
+            missing_info = result.get("missing_information", [])
+            if isinstance(missing_info, str):
+                missing_info = [missing_info]
+            elif not isinstance(missing_info, list):
+                missing_info = []
             
             # Determine urgency based on classification
             urgency = UrgencyEnum.MEDIUM
@@ -299,7 +312,7 @@ class TriageOrchestrator:
                 query_type=classification.query_type.value,
                 issue_summary=result.get("issue_summary"),
                 urgency=urgency,
-                missing_information=result.get("missing_information", []),
+                missing_information=missing_info,
                 phone_number=result.get("phone_number"),
                 account_number=result.get("account_number")
             )
@@ -314,7 +327,8 @@ class TriageOrchestrator:
             ]
             
             if missing_critical:
-                extracted.missing_information.extend(missing_critical)
+                existing = set(extracted.missing_information or [])
+                extracted.missing_information.extend([f for f in missing_critical if f not in existing])
                 extracted.requires_human_intervention = True
             
             return ExtractionResult(
@@ -356,24 +370,103 @@ class TriageOrchestrator:
             result = self.llm.summarize_email(email.subject, email.body)
             
             from src.models import SummarizationResult
+
+            summary_text = (result.get("summary") or "").strip()
+            bullet_points = [
+                str(p).strip() for p in (result.get("bullet_points") or [])
+                if str(p).strip()
+            ]
+            key_terms = [
+                str(k).strip() for k in (result.get("key_terms") or [])
+                if str(k).strip()
+            ]
+
+            # Guardrail: if model output is sparse, auto-build deterministic summary.
+            if not summary_text:
+                summary_text = self._fallback_summary_text(email)
+            if not bullet_points:
+                bullet_points = self._fallback_bullets(email)
+            if not key_terms:
+                key_terms = self._extract_key_terms(email)
             
             return SummarizationResult(
-                summary=result.get("summary", ""),
-                bullet_points=result.get("bullet_points", []),
-                key_terms=result.get("key_terms", [])
+                summary=summary_text,
+                bullet_points=bullet_points[:3],
+                key_terms=key_terms[:5],
             )
         except Exception as e:
             logger.warning(f"Summarization failed: {str(e)}")
-            body_preview = email.body[:220]
             return SummarizationResult(
-                summary=f"Email about: {email.subject}",
-                bullet_points=[
-                    f"Subject indicates: {email.subject}",
-                    f"Primary concern excerpt: {body_preview}",
-                    "Requires review based on extracted details"
-                ],
-                key_terms=[email.subject.split(" ")[0]] if email.subject else []
+                summary=self._fallback_summary_text(email),
+                bullet_points=self._fallback_bullets(email),
+                key_terms=self._extract_key_terms(email),
             )
+
+    def _fallback_summary_text(self, email: PreprocessedEmail) -> str:
+        """Deterministic summary when LLM output is missing/weak."""
+        body = (email.body or "").strip()
+        preview = re.sub(r"\s+", " ", body)[:240]
+        if not preview:
+            preview = "Customer message body is empty or unreadable."
+        return f"Customer wrote regarding '{email.subject}'. Core request appears to be: {preview}"
+
+    def _fallback_bullets(self, email: PreprocessedEmail) -> List[str]:
+        body = re.sub(r"\s+", " ", email.body or "")
+        return [
+            f"Subject context: {email.subject or 'No subject'}",
+            f"Primary issue snippet: {body[:180] or 'No issue text extracted'}",
+            "Action required: review details and respond with compliant next steps",
+        ]
+
+    def _extract_key_terms(self, email: PreprocessedEmail) -> List[str]:
+        text = f"{email.subject} {email.body}".lower()
+        candidates = [
+            "folio", "transaction", "bank account", "kyc", "capital gain",
+            "statement", "legal heir", "refund", "update", "rejection", "sip",
+        ]
+        return [term for term in candidates if term in text][:5]
+
+    def _build_business_breakdown(
+        self,
+        email: PreprocessedEmail,
+        classification: ClassificationResult,
+        extraction: ExtractionResult,
+        summary: SummarizationResult,
+    ) -> Dict[str, Any]:
+        """Structured breakdown for business tab: robust to noisy emails."""
+        body = re.sub(r"\s+", " ", email.body or "")
+        asks: List[str] = []
+        ask_patterns = [
+            r"\bplease\s+([^\.;]{5,120})",
+            r"\bkindly\s+([^\.;]{5,120})",
+            r"\bi\s+want\s+to\s+([^\.;]{5,120})",
+            r"\brequest\s+for\s+([^\.;]{5,120})",
+        ]
+        for pat in ask_patterns:
+            for m in re.findall(pat, body, flags=re.IGNORECASE):
+                txt = " ".join(m.strip().split())
+                if txt and txt.lower() not in [a.lower() for a in asks]:
+                    asks.append(txt)
+                if len(asks) >= 3:
+                    break
+            if len(asks) >= 3:
+                break
+
+        fields = extraction.fields
+        identifiers = {
+            "folio_number": fields.folio_number,
+            "transaction_id": fields.transaction_id,
+            "account_number": fields.account_number,
+            "phone_number": fields.phone_number,
+        }
+
+        return {
+            "customer_intent": summary.summary,
+            "query_category": classification.query_type.value,
+            "customer_asks": asks,
+            "identified_entities": {k: v for k, v in identifiers.items() if v},
+            "missing_information": fields.missing_information or [],
+        }
     
     def _generate_response(
         self,
@@ -487,18 +580,27 @@ class TriageOrchestrator:
 
         if not extracted.customer_name and email.sender_name:
             extracted.customer_name = email.sender_name
+        if not extracted.customer_name:
+            extracted.customer_name = contact_info.get("customer_name")
         if not extracted.folio_number:
             extracted.folio_number = contact_info.get("folio_number")
         if not extracted.transaction_id:
             extracted.transaction_id = contact_info.get("transaction_id")
         if not extracted.phone_number:
             extracted.phone_number = contact_info.get("phone_number")
+        if not extracted.account_number:
+            extracted.account_number = contact_info.get("account_number")
 
         if not extracted.issue_summary:
             extracted.issue_summary = f"Customer query related to {classification.query_type.value}"
 
         if classification.query_type == QueryTypeEnum.LEGAL_HEIR_CLAIM:
             extracted.urgency = UrgencyEnum.HIGH
+
+        # Fallback to sender local-part if no explicit name was found.
+        if not extracted.customer_name and email.sender_email:
+            local_part = email.sender_email.split("@", 1)[0]
+            extracted.customer_name = local_part.replace(".", " ").replace("_", " ").strip().title()
 
         return extracted
     

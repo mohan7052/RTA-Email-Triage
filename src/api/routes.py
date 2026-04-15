@@ -2,7 +2,7 @@
 FastAPI endpoints for Email Triage System
 """
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Query
+from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Query, Request
 from fastapi.responses import HTMLResponse
 from typing import List, Optional
 import uuid
@@ -80,33 +80,25 @@ async def outlook_login(
         Authorization URL for user to visit
     """
     try:
-        if not client_id or not client_secret:
-            from src.config import settings
-            env_file_path = ".env"
-            env_vars = {}
-            if os.path.exists(env_file_path):
-                with open(env_file_path) as f:
-                    for line in f:
-                        if '=' in line and not line.startswith('#'):
-                            k, v = line.strip().split('=', 1)
-                            env_vars[k] = v
-            
-            client_id = client_id or env_vars.get("AZURE_CLIENT_ID")
-            client_secret = client_secret or env_vars.get("AZURE_CLIENT_SECRET")
-            tenant_id = env_vars.get("AZURE_TENANT_ID", "common")
-        else:
-            # Even when creds are passed as query params, prefer the tenant from settings
-            from src.config import settings
-            tenant_id = settings.AZURE_TENANT_ID or "common"
-        
-        if not client_id or not client_secret:
+        from src.config import settings
+
+        resolved_client_id = client_id or settings.AZURE_CLIENT_ID
+        resolved_client_secret = client_secret or settings.AZURE_CLIENT_SECRET
+        resolved_tenant_id = settings.AZURE_TENANT_ID or "common"
+
+        if not resolved_client_id:
             raise HTTPException(
                 status_code=400,
-                detail="Azure AD credentials not provided. Set AZURE_CLIENT_ID and AZURE_CLIENT_SECRET in .env"
+                detail="Azure AD client ID not provided. Set AZURE_CLIENT_ID in .env or pass client_id."
+            )
+        if not resolved_client_secret:
+            raise HTTPException(
+                status_code=400,
+                detail="Azure AD client secret not provided. Set AZURE_CLIENT_SECRET in .env or pass client_secret."
             )
         
         # Initialize or reuse client
-        outlook_client = _ensure_outlook_client(client_id, client_secret, tenant_id)
+        outlook_client = _ensure_outlook_client(resolved_client_id, resolved_client_secret, resolved_tenant_id)
         
         # Generate auth URL
         auth_url = outlook_client.get_auth_url(redirect_uri)
@@ -144,9 +136,22 @@ async def outlook_device_start(
             "interval": payload.get("interval"),
             "message": payload.get("message"),
         }
-    except Exception as e:
+    except ValueError as e:
         logger.error(f"Error starting device login: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        msg = str(e)
+        logger.error(f"Error starting device login: {msg}")
+        if "AADSTS70002" in msg or "must be marked as 'mobile'" in msg:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Device code flow is disabled for this app registration. "
+                    "In Azure Portal, add 'Mobile and desktop applications' platform and enable "
+                    "'Allow public client flows', or use Browser OAuth flow instead."
+                ),
+            )
+        raise HTTPException(status_code=500, detail=msg)
 
 
 @router.post("/auth/outlook/device/complete")
@@ -158,6 +163,8 @@ async def outlook_device_complete(
 ):
     """Complete device-code login by polling token endpoint."""
     try:
+        from src.config import settings
+
         previous_device_payload = None
         try:
             previous_client = get_outlook_client()
@@ -174,18 +181,36 @@ async def outlook_device_complete(
         else:
             client = _ensure_outlook_client()
 
-        if not client.client_secret:
+        effective_client_id = client_id or client.client_id or settings.AZURE_CLIENT_ID
+        effective_client_secret = client_secret or client.client_secret or settings.AZURE_CLIENT_SECRET
+
+        if not effective_client_secret:
             raise HTTPException(
                 status_code=400,
                 detail="Device code completion requires AZURE_CLIENT_SECRET for this app registration. Provide client_secret or set AZURE_CLIENT_SECRET in .env."
             )
 
-        result = await client.complete_device_code_flow(timeout_seconds=timeout_seconds)
+        logger.info(
+            "Completing device login (has_client_id=%s, has_client_secret=%s)",
+            bool(effective_client_id),
+            bool(effective_client_secret),
+        )
+
+        result = await client.complete_device_code_flow(
+            timeout_seconds=timeout_seconds,
+            client_secret_override=effective_client_secret,
+            client_id_override=effective_client_id,
+        )
         return {
             "success": True,
             "message": "Device login completed successfully",
             "expires_in": result.get("expires_in"),
         }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        logger.error(f"Error completing device login: {str(e)}")
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Error completing device login: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -227,6 +252,7 @@ async def outlook_callback(
 
 @router.get("/auth/outlook/callback", response_class=HTMLResponse)
 async def outlook_callback_browser(
+    request: Request,
     code: Optional[str] = Query(None),
     error: Optional[str] = Query(None),
     error_description: Optional[str] = Query(None),
@@ -256,8 +282,12 @@ async def outlook_callback_browser(
                 status_code=400,
             )
 
-        outlook_client = get_outlook_client()
-        await outlook_client.get_access_token(code)
+        outlook_client = _ensure_outlook_client()
+
+        # Use the exact callback URL hit by browser (without query string) as redirect_uri.
+        # This avoids failures when in-memory last_redirect_uri is lost after reload/restart.
+        callback_redirect_uri = str(request.url).split("?", 1)[0]
+        await outlook_client.get_access_token(code, redirect_uri=callback_redirect_uri)
 
         return HTMLResponse(
             content="""
@@ -341,7 +371,32 @@ async def fetch_outlook_emails(
 @router.get("/outlook/status")
 async def outlook_status():
     """Return current Outlook client/token status for UI diagnostics."""
+    try:
+        _ensure_outlook_client()
+    except Exception:
+        # Return raw status even if credentials are missing/not configured.
+        pass
     return get_outlook_status()
+
+
+@router.get("/outlook/whoami")
+async def outlook_whoami():
+    """Return Microsoft identity and mailbox for currently authenticated token."""
+    try:
+        outlook_client = _ensure_outlook_client()
+        profile = await outlook_client.get_current_user_profile()
+        return {
+            "id": profile.get("id"),
+            "display_name": profile.get("displayName"),
+            "mail": profile.get("mail"),
+            "user_principal_name": profile.get("userPrincipalName"),
+            "mailbox": profile.get("mail") or profile.get("userPrincipalName"),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error getting Outlook profile: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/outlook/fetch-and-process")

@@ -147,7 +147,16 @@ Respond in JSON format only:
             )
             
             result_text = response.choices[0].message.content
-            result = json.loads(result_text)
+            try:
+                result = json.loads(result_text)
+            except json.JSONDecodeError:
+                # Recover JSON if model wraps it with extra text/markdown.
+                start = result_text.find("{")
+                end = result_text.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    result = json.loads(result_text[start:end + 1])
+                else:
+                    raise
             logger.debug(f"Extracted fields: {result}")
             return result
             
