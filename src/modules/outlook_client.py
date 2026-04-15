@@ -8,6 +8,7 @@ import asyncio
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
 import json
+from urllib.parse import urlencode
 from src.config import settings
 from src.models import RawEmail
 from src.logger import get_logger
@@ -51,6 +52,8 @@ class OutlookGraphClient:
         self.access_token = access_token
         self.refresh_token = None
         self.token_expires_at = None
+        self.last_redirect_uri = None
+        self.device_code_payload: Optional[Dict[str, Any]] = None
         
         logger.info("Outlook Graph Client initialized")
     
@@ -73,13 +76,15 @@ class OutlookGraphClient:
             "state": state,
             "prompt": "select_account"
         }
+
+        self.last_redirect_uri = redirect_uri
         
         authorize_url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/authorize"
-        url = f"{authorize_url}?{'&'.join(f'{k}={v}' for k, v in params.items())}"
+        url = f"{authorize_url}?{urlencode(params)}"
         logger.info("Generated auth URL for user login")
         return url
     
-    async def get_access_token(self, auth_code: str, redirect_uri: str) -> Dict[str, Any]:
+    async def get_access_token(self, auth_code: str, redirect_uri: Optional[str] = None) -> Dict[str, Any]:
         """
         Exchange authorization code for access token
         
@@ -91,12 +96,16 @@ class OutlookGraphClient:
             Token response with access_token, refresh_token, expires_in
         """
         try:
+            effective_redirect_uri = redirect_uri or self.last_redirect_uri
+            if not effective_redirect_uri:
+                raise ValueError("No redirect_uri provided and no previous redirect URI stored")
+
             async with aiohttp.ClientSession() as session:
                 data = {
                     "client_id": self.client_id,
                     "client_secret": self.client_secret,
                     "code": auth_code,
-                    "redirect_uri": redirect_uri,
+                    "redirect_uri": effective_redirect_uri,
                     "grant_type": "authorization_code",
                     "scope": " ".join(self.SCOPES)
                 }
@@ -122,6 +131,73 @@ class OutlookGraphClient:
         except Exception as e:
             logger.error(f"Error getting access token: {str(e)}")
             raise
+
+    async def start_device_code_flow(self) -> Dict[str, Any]:
+        """
+        Start device-code login flow (robust fallback when redirect URI setup is difficult).
+        """
+        if not self.client_id:
+            raise ValueError("Client ID is required for device code flow")
+
+        token_url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/devicecode"
+        data = {
+            "client_id": self.client_id,
+            "scope": " ".join(self.SCOPES),
+        }
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(token_url, data=data) as response:
+                payload = await response.json()
+                if response.status != 200:
+                    raise Exception(payload.get("error_description") or str(payload))
+
+                self.device_code_payload = payload
+                logger.info("Device code flow started")
+                return payload
+
+    async def complete_device_code_flow(self, timeout_seconds: int = 180) -> Dict[str, Any]:
+        """
+        Poll token endpoint until device-code login completes or times out.
+        """
+        if not self.device_code_payload:
+            raise ValueError("Device code flow not started")
+
+        device_code = self.device_code_payload.get("device_code")
+        interval = int(self.device_code_payload.get("interval", 5))
+        deadline = datetime.now().timestamp() + timeout_seconds
+        token_url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token"
+
+        while datetime.now().timestamp() < deadline:
+            post_data = {
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "client_id": self.client_id,
+                "device_code": device_code,
+            }
+
+            # For confidential clients, include secret if available.
+            if self.client_secret:
+                post_data["client_secret"] = self.client_secret
+
+            async with aiohttp.ClientSession() as session:
+                async with session.post(token_url, data=post_data) as response:
+                    payload = await response.json()
+
+            if "access_token" in payload:
+                self.access_token = payload.get("access_token")
+                self.refresh_token = payload.get("refresh_token")
+                expires_in = payload.get("expires_in", 3600)
+                self.token_expires_at = datetime.now() + timedelta(seconds=expires_in)
+                logger.info("Device code login completed")
+                return payload
+
+            err = payload.get("error")
+            if err in ["authorization_pending", "slow_down"]:
+                await asyncio.sleep(interval + (2 if err == "slow_down" else 0))
+                continue
+
+            raise Exception(payload.get("error_description") or str(payload))
+
+        raise TimeoutError("Timed out waiting for device code authentication")
     
     async def refresh_access_token(self) -> Dict[str, Any]:
         """
@@ -195,15 +271,15 @@ class OutlookGraphClient:
                 "Content-Type": "application/json"
             }
             
-            # Build filter query
-            filter_query = []
+            # Build Graph query params safely
+            query_params = {
+                "$top": limit,
+                "$orderby": "receivedDateTime desc"
+            }
             if unread_only:
-                filter_query.append("isRead eq false")
-            
-            filter_str = f"?$filter={' and '.join(filter_query)}" if filter_query else ""
-            
-            # Construct URL
-            url = f"{self.GRAPH_API_BASE}/me/mailFolders/{folder}/messages{filter_str}&$top={limit}&$orderby=receivedDateTime desc"
+                query_params["$filter"] = "isRead eq false"
+
+            url = f"{self.GRAPH_API_BASE}/me/mailFolders/{folder}/messages?{urlencode(query_params)}"
             
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, headers=headers) as response:
@@ -249,15 +325,14 @@ class OutlookGraphClient:
                 "Content-Type": "application/json"
             }
             
-            # Build filter query
-            filter_query = []
+            query_params = {
+                "$top": limit_per_batch,
+                "$orderby": "receivedDateTime desc"
+            }
             if unread_only:
-                filter_query.append("isRead eq false")
-            
-            filter_str = f"?$filter={' and '.join(filter_query)}" if filter_query else ""
-            
-            # Initial URL
-            url = f"{self.GRAPH_API_BASE}/me/mailFolders/{folder}/messages{filter_str}&$top={limit_per_batch}&$orderby=receivedDateTime desc"
+                query_params["$filter"] = "isRead eq false"
+
+            url = f"{self.GRAPH_API_BASE}/me/mailFolders/{folder}/messages?{urlencode(query_params)}"
             
             async with aiohttp.ClientSession() as session:
                 while url:
@@ -435,7 +510,7 @@ class OutlookGraphClient:
 outlook_client: Optional[OutlookGraphClient] = None
 
 
-def initialize_outlook_client(client_id: str, client_secret: str, tenant_id: str = "common") -> OutlookGraphClient:
+def initialize_outlook_client(client_id: str, client_secret: Optional[str] = None, tenant_id: str = "common") -> OutlookGraphClient:
     """Initialize global Outlook client"""
     global outlook_client
     outlook_client = OutlookGraphClient(
@@ -451,3 +526,21 @@ def get_outlook_client() -> OutlookGraphClient:
     if outlook_client is None:
         raise ValueError("Outlook client not initialized. Call initialize_outlook_client first.")
     return outlook_client
+
+
+def get_outlook_status() -> Dict[str, Any]:
+    """Get current Outlook auth/client status for UI diagnostics."""
+    if outlook_client is None:
+        return {
+            "initialized": False,
+            "authenticated": False,
+            "token_expires_at": None,
+            "tenant_id": None,
+        }
+
+    return {
+        "initialized": True,
+        "authenticated": bool(outlook_client.access_token),
+        "token_expires_at": outlook_client.token_expires_at.isoformat() if outlook_client.token_expires_at else None,
+        "tenant_id": outlook_client.tenant_id,
+    }

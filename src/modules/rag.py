@@ -6,6 +6,7 @@ Handles compliance document storage and retrieval
 import os
 import json
 import hashlib
+import re
 from typing import List, Dict, Any, Tuple, Optional
 import numpy as np
 import faiss
@@ -159,6 +160,7 @@ class ComplianceRAG:
     def __init__(self):
         """Initialize RAG system"""
         self.vector_db = VectorDB()
+        self.raw_documents: List[Dict[str, Any]] = []
     
     def ingest_documents(self, docs: List[Dict[str, str]]):
         """
@@ -168,6 +170,9 @@ class ComplianceRAG:
             docs: List of dicts with keys: id, content, type (SEBI/AMFI/SOP), version
         """
         try:
+            ingested_chunks = 0
+            fallback_only_chunks = 0
+
             for doc in docs:
                 doc_id = doc.get("id", f"doc_{len(self.vector_db.metadata)}")
                 content = doc.get("content", "")
@@ -178,6 +183,15 @@ class ComplianceRAG:
                 
                 # Chunk large documents
                 chunks = self._chunk_text(content, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
+
+                self.raw_documents.append(
+                    {
+                        "doc_id": doc_id,
+                        "content": content,
+                        "type": doc.get("type", "Unknown"),
+                        "version": doc.get("version", "1.0"),
+                    }
+                )
                 
                 for i, chunk in enumerate(chunks):
                     chunk_id = f"{doc_id}_chunk_{i}"
@@ -189,9 +203,17 @@ class ComplianceRAG:
                         "total_chunks": len(chunks)
                     }
                     
-                    self.vector_db.add_document(chunk_id, chunk, metadata)
+                    try:
+                        self.vector_db.add_document(chunk_id, chunk, metadata)
+                        ingested_chunks += 1
+                    except Exception as e:
+                        # Fallback mode: keep raw documents retrievable even if embeddings fail.
+                        fallback_only_chunks += 1
+                        logger.warning(f"Embedding ingestion failed for {chunk_id}: {str(e)}")
             
-            logger.info(f"Ingested {len(docs)} documents ({self.vector_db.index.ntotal} chunks)")
+            logger.info(
+                f"Ingested {len(docs)} documents | vector_chunks={ingested_chunks} | fallback_chunks={fallback_only_chunks}"
+            )
             
         except Exception as e:
             logger.error(f"Error ingesting documents: {str(e)}")
@@ -242,8 +264,7 @@ class ComplianceRAG:
             results = self.vector_db.search(query, k=k)
             
             if not results:
-                logger.warning("No relevant documents found")
-                return []
+                return self._keyword_fallback_retrieve(query, k)
             
             # Extract document texts
             docs = [doc_text for doc_text, _ in results]
@@ -253,7 +274,34 @@ class ComplianceRAG:
             
         except Exception as e:
             logger.error(f"Error retrieving context: {str(e)}")
+            return self._keyword_fallback_retrieve(query, k)
+
+    def _keyword_fallback_retrieve(self, query: str, k: int) -> List[str]:
+        """Fallback retrieval using simple keyword overlap when embeddings are unavailable."""
+        if not self.raw_documents:
+            logger.warning("No fallback raw documents available for retrieval")
             return []
+
+        query_tokens = set(re.findall(r"[a-zA-Z0-9]{3,}", query.lower()))
+        if not query_tokens:
+            return [d["content"][:700] for d in self.raw_documents[:k]]
+
+        scored_docs: List[Tuple[float, str]] = []
+        for doc in self.raw_documents:
+            content = doc.get("content", "")
+            content_tokens = set(re.findall(r"[a-zA-Z0-9]{3,}", content.lower()))
+            overlap = len(query_tokens.intersection(content_tokens))
+            if overlap > 0:
+                scored_docs.append((float(overlap), content[:900]))
+
+        if not scored_docs:
+            logger.warning("Keyword fallback found no overlap; returning top raw docs")
+            return [d["content"][:700] for d in self.raw_documents[:k]]
+
+        scored_docs.sort(key=lambda x: x[0], reverse=True)
+        docs = [content for _, content in scored_docs[:k]]
+        logger.info(f"Fallback retrieval returned {len(docs)} document chunks")
+        return docs
     
     def validate_response_grounding(
         self,

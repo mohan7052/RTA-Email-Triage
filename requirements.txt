@@ -22,3 +22,5 @@ httpx
 msgraph-core
 azure-identity
 msgraph-sdk
+streamlit
+streamlit-autorefresh

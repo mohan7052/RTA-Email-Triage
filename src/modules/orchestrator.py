@@ -4,7 +4,7 @@ Main triage orchestrator - coordinates all modules
 
 import time
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Dict, Any, List
 from src.models import (
     RawEmail, PreprocessedEmail, TriageResult, QueryTypeEnum,
     ClassificationResult, ExtractionResult, SummarizationResult,
@@ -124,25 +124,157 @@ class TriageOrchestrator:
             
             # Return minimal result on error
             return self._create_error_result(raw_email, str(e), time.time() - start_time)
+
+    def process_email_with_trace(self, raw_email: RawEmail) -> Dict[str, Any]:
+        """
+        Process email and return detailed stage outputs for UI/demo tracing.
+
+        Args:
+            raw_email: Raw email from source (Outlook)
+
+        Returns:
+            Dict with stage-by-stage outputs and final triage result
+        """
+        start_time = time.time()
+        logger.info(f"Starting traced triage for email {raw_email.email_id}")
+
+        trace: Dict[str, Any] = {
+            "email_id": raw_email.email_id,
+            "started_at": datetime.utcnow().isoformat(),
+            "stages": {}
+        }
+
+        try:
+            preprocessed = self.preprocessor.preprocess(raw_email)
+            trace["stages"]["preprocessing"] = {
+                "subject": preprocessed.subject,
+                "body_length": len(preprocessed.body),
+                "language": preprocessed.language,
+                "clean_body_preview": preprocessed.body[:500]
+            }
+
+            classification_result = self._classify_email(preprocessed)
+            trace["stages"]["classification"] = {
+                "query_type": classification_result.query_type.value,
+                "confidence_score": classification_result.confidence_score
+            }
+
+            extraction_result = self._extract_fields(preprocessed, classification_result)
+            trace["stages"]["extraction"] = {
+                "fields": extraction_result.fields.dict(),
+                "extraction_confidence": extraction_result.extraction_confidence
+            }
+
+            summary_result = self._summarize_email(preprocessed)
+            trace["stages"]["summarization"] = {
+                "summary": summary_result.summary,
+                "bullet_points": summary_result.bullet_points,
+                "key_terms": summary_result.key_terms
+            }
+
+            compliance_docs = self.rag.retrieve_context(preprocessed.body)
+            trace["stages"]["rag_retrieval"] = {
+                "retrieved_count": len(compliance_docs),
+                "top_chunks": [doc[:400] for doc in compliance_docs[:3]]
+            }
+
+            suggested_response = self._generate_response(
+                preprocessed,
+                extraction_result,
+                compliance_docs,
+                classification_result
+            )
+            trace["stages"]["response_generation"] = {
+                "draft_response": suggested_response
+            }
+
+            compliance_check = self._validate_compliance(suggested_response, compliance_docs)
+            trace["stages"]["compliance_validation"] = {
+                "passed": compliance_check.passed,
+                "confidence_score": compliance_check.confidence_score,
+                "risk_level": compliance_check.risk_level,
+                "violations": compliance_check.violations,
+                "notes": compliance_check.compliance_notes,
+                "reference_docs_used": compliance_check.reference_docs_used
+            }
+
+            decision = self._make_decision(
+                classification_result,
+                extraction_result,
+                compliance_check,
+                preprocessed
+            )
+            trace["stages"]["decision_engine"] = {
+                "action": decision.action.value,
+                "assigned_team": decision.assigned_team,
+                "requires_human_review": decision.requires_human_review,
+                "reason": decision.reason,
+                "escalation_reason": decision.escalation_reason
+            }
+
+            processing_time = time.time() - start_time
+            result = TriageResult(
+                email_id=raw_email.email_id,
+                classification=classification_result.query_type,
+                classification_confidence=classification_result.confidence_score,
+                summary=summary_result.summary,
+                bullet_points=summary_result.bullet_points,
+                extracted_fields=extraction_result.fields,
+                extraction_confidence=extraction_result.extraction_confidence,
+                compliance_check_passed=compliance_check.passed,
+                reference_docs_used=compliance_check.reference_docs_used,
+                compliance_confidence=compliance_check.confidence_score,
+                compliance_notes=compliance_check.compliance_notes,
+                risk_level=compliance_check.risk_level,
+                suggested_response=suggested_response,
+                action=decision.action,
+                assigned_team=decision.assigned_team,
+                requires_human_review=decision.requires_human_review,
+                decision_reason=decision.reason,
+                processing_time_seconds=processing_time
+            )
+
+            trace["processing_time_seconds"] = processing_time
+            trace["result"] = result.dict()
+            return trace
+
+        except Exception as e:
+            logger.error(f"Error in traced processing for {raw_email.email_id}: {str(e)}", exc_info=True)
+            processing_time = time.time() - start_time
+            error_result = self._create_error_result(raw_email, str(e), processing_time)
+            trace["processing_time_seconds"] = processing_time
+            trace["error"] = str(e)
+            trace["result"] = error_result.dict()
+            return trace
     
     def _classify_email(self, email: PreprocessedEmail) -> ClassificationResult:
         """Classify email using LLM"""
         try:
             result = self.llm.classify_email(email.subject, email.body)
-            
-            query_type = QueryTypeEnum(result.get("query_type", "Unknown"))
+
+            raw_type = result.get("query_type", "Unknown")
             confidence = float(result.get("confidence_score", 0.0))
-            
-            return ClassificationResult(
+
+            try:
+                query_type = QueryTypeEnum(raw_type)
+            except Exception:
+                query_type = QueryTypeEnum.UNKNOWN
+
+            llm_result = ClassificationResult(
                 query_type=query_type,
                 confidence_score=min(max(confidence, 0.0), 1.0)
             )
+
+            # If model output is weak/unknown, use deterministic fallback for demo stability.
+            rule_result = self._rule_based_classification(email.subject, email.body)
+            if llm_result.query_type == QueryTypeEnum.UNKNOWN or llm_result.confidence_score < 0.45:
+                if rule_result.confidence_score >= llm_result.confidence_score:
+                    return rule_result
+
+            return llm_result
         except Exception as e:
             logger.warning(f"Classification failed: {str(e)}")
-            return ClassificationResult(
-                query_type=QueryTypeEnum.UNKNOWN,
-                confidence_score=0.0
-            )
+            return self._rule_based_classification(email.subject, email.body)
     
     def _extract_fields(
         self,
@@ -171,6 +303,8 @@ class TriageOrchestrator:
                 phone_number=result.get("phone_number"),
                 account_number=result.get("account_number")
             )
+
+            extracted = self._enrich_extracted_fields(extracted, email, classification)
             
             # Check for critical missing fields
             critical_fields = decision_engine.CRITICAL_FIELDS.get(classification.query_type, [])
@@ -189,12 +323,31 @@ class TriageOrchestrator:
             )
         except Exception as e:
             logger.warning(f"Field extraction failed: {str(e)}")
+            contact_info = self.preprocessor.extract_contact_info(email.body)
+            fallback_missing = []
+            critical_fields = decision_engine.CRITICAL_FIELDS.get(classification.query_type, [])
+            for field in critical_fields:
+                if not contact_info.get(field):
+                    fallback_missing.append(field)
+
+            fallback_urgency = UrgencyEnum.HIGH if classification.query_type == QueryTypeEnum.LEGAL_HEIR_CLAIM else UrgencyEnum.MEDIUM
+            fallback_fields = ExtractedFields(
+                    customer_name=email.sender_name,
+                    folio_number=contact_info.get("folio_number"),
+                    transaction_id=contact_info.get("transaction_id"),
+                    query_type=classification.query_type.value,
+                    issue_summary=f"Customer query related to {classification.query_type.value}",
+                    urgency=fallback_urgency,
+                    missing_information=fallback_missing,
+                    phone_number=contact_info.get("phone_number"),
+                    requires_human_intervention=bool(fallback_missing)
+                )
+
+            fallback_fields = self._enrich_extracted_fields(fallback_fields, email, classification)
+
             return ExtractionResult(
-                fields=ExtractedFields(
-                    urgency=UrgencyEnum.MEDIUM,
-                    missing_information=["all"]
-                ),
-                extraction_confidence=0.0
+                fields=fallback_fields,
+                extraction_confidence=0.55
             )
     
     def _summarize_email(self, email: PreprocessedEmail) -> SummarizationResult:
@@ -211,10 +364,15 @@ class TriageOrchestrator:
             )
         except Exception as e:
             logger.warning(f"Summarization failed: {str(e)}")
+            body_preview = email.body[:220]
             return SummarizationResult(
                 summary=f"Email about: {email.subject}",
-                bullet_points=[email.body[:100]],
-                key_terms=[]
+                bullet_points=[
+                    f"Subject indicates: {email.subject}",
+                    f"Primary concern excerpt: {body_preview}",
+                    "Requires review based on extracted details"
+                ],
+                key_terms=[email.subject.split(" ")[0]] if email.subject else []
             )
     
     def _generate_response(
@@ -229,7 +387,17 @@ class TriageOrchestrator:
             # If no documents found, use fallback
             if not compliance_docs:
                 logger.warning("No compliance documents found for RAG")
-                return "We are reviewing your request and will get back to you."
+                return self.decision_engine.get_suggested_response_template(
+                    decision_engine.make_decision(
+                        classification.query_type,
+                        classification.confidence_score,
+                        extraction.fields,
+                        ComplianceCheckResult(passed=False, confidence_score=0.0),
+                        email.subject,
+                        email.body
+                    ).action,
+                    classification.query_type
+                )
             
             response = self.llm.generate_response(
                 email.subject,
@@ -243,7 +411,17 @@ class TriageOrchestrator:
             return response
         except Exception as e:
             logger.warning(f"Response generation failed: {str(e)}")
-            return "We are reviewing your request and will get back to you."
+            return self.decision_engine.get_suggested_response_template(
+                decision_engine.make_decision(
+                    classification.query_type,
+                    classification.confidence_score,
+                    extraction.fields,
+                    ComplianceCheckResult(passed=False, confidence_score=0.0),
+                    email.subject,
+                    email.body
+                ).action,
+                classification.query_type
+            )
     
     def _validate_compliance(
         self,
@@ -278,6 +456,51 @@ class TriageOrchestrator:
                 risk_level="High",
                 compliance_notes=f"Validation error: {str(e)}"
             )
+
+    def _rule_based_classification(self, subject: str, body: str) -> ClassificationResult:
+        """Fallback keyword-based classification for demo resilience."""
+        text = f"{subject} {body}".lower()
+
+        rules: List[tuple] = [
+            (QueryTypeEnum.LEGAL_HEIR_CLAIM, ["legal heir", "succession", "death certificate", "passed away"]),
+            (QueryTypeEnum.BANK_ACCOUNT_UPDATE, ["bank account", "cancelled cheque", "update bank", "ifsc"]),
+            (QueryTypeEnum.TRANSACTION_REJECTION, ["transaction rejected", "sip rejected", "rejected", "failed transaction"]),
+            (QueryTypeEnum.CAPITAL_GAIN_STATEMENT, ["capital gain", "tax", "statement", "financial year"]),
+            (QueryTypeEnum.CONTACT_REQUEST, ["call me", "contact me", "phone", "reach me"]),
+            (QueryTypeEnum.GENERAL_INQUIRY, ["how to", "what is", "help", "inquiry", "enquiry"]),
+        ]
+
+        for query_type, keywords in rules:
+            if any(keyword in text for keyword in keywords):
+                return ClassificationResult(query_type=query_type, confidence_score=0.65)
+
+        return ClassificationResult(query_type=QueryTypeEnum.UNKNOWN, confidence_score=0.4)
+
+    def _enrich_extracted_fields(
+        self,
+        extracted,
+        email: PreprocessedEmail,
+        classification: ClassificationResult,
+    ):
+        """Backfill key fields from deterministic parsers when LLM output is sparse."""
+        contact_info = self.preprocessor.extract_contact_info(email.body)
+
+        if not extracted.customer_name and email.sender_name:
+            extracted.customer_name = email.sender_name
+        if not extracted.folio_number:
+            extracted.folio_number = contact_info.get("folio_number")
+        if not extracted.transaction_id:
+            extracted.transaction_id = contact_info.get("transaction_id")
+        if not extracted.phone_number:
+            extracted.phone_number = contact_info.get("phone_number")
+
+        if not extracted.issue_summary:
+            extracted.issue_summary = f"Customer query related to {classification.query_type.value}"
+
+        if classification.query_type == QueryTypeEnum.LEGAL_HEIR_CLAIM:
+            extracted.urgency = UrgencyEnum.HIGH
+
+        return extracted
     
     def _make_decision(
         self,

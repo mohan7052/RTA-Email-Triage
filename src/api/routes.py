@@ -3,10 +3,12 @@ FastAPI endpoints for Email Triage System
 """
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Query
+from fastapi.responses import HTMLResponse
 from typing import List, Optional
 import uuid
 from datetime import datetime
 import os
+import re
 import PyPDF2
 from docx import Document
 
@@ -15,7 +17,7 @@ from src.models import (
 )
 from src.modules.orchestrator import triage_orchestrator
 from src.modules.rag import compliance_rag
-from src.modules.outlook_client import get_outlook_client, initialize_outlook_client
+from src.modules.outlook_client import get_outlook_client, initialize_outlook_client, get_outlook_status
 from src.logger import get_logger
 
 logger = get_logger("api")
@@ -26,9 +28,48 @@ router = APIRouter(prefix="/api/triage", tags=["Triage"])
 triage_results = {}
 
 
+def _ensure_outlook_client(client_id: Optional[str] = None, client_secret: Optional[str] = None, tenant_id: Optional[str] = None):
+    """Ensure global Outlook client is initialized from params or settings.
+
+    If explicit credentials are provided, always reinitialize so that client_secret
+    is correctly stored (needed for confidential-client token requests).
+    """
+    from src.config import settings
+
+    if client_id or client_secret or tenant_id:
+        # Explicit credentials supplied – always (re)initialize to capture them
+        cid = client_id or settings.AZURE_CLIENT_ID
+        csec = client_secret or settings.AZURE_CLIENT_SECRET
+        tid = tenant_id or settings.AZURE_TENANT_ID or "common"
+        if not cid:
+            raise ValueError("AZURE_CLIENT_ID is required")
+        return initialize_outlook_client(cid, csec, tid)
+
+    # No credentials supplied – reuse existing client or fall back to settings
+    try:
+        client = get_outlook_client()
+
+        # Backfill missing credentials from settings for confidential-client flows.
+        if not client.client_id and settings.AZURE_CLIENT_ID:
+            client.client_id = settings.AZURE_CLIENT_ID
+        if not client.client_secret and settings.AZURE_CLIENT_SECRET:
+            client.client_secret = settings.AZURE_CLIENT_SECRET
+        if not client.tenant_id and settings.AZURE_TENANT_ID:
+            client.tenant_id = settings.AZURE_TENANT_ID
+
+        return client
+    except Exception:
+        cid = settings.AZURE_CLIENT_ID
+        csec = settings.AZURE_CLIENT_SECRET
+        tid = settings.AZURE_TENANT_ID or "common"
+        if not cid:
+            raise ValueError("AZURE_CLIENT_ID is required")
+        return initialize_outlook_client(cid, csec, tid)
+
+
 @router.post("/auth/outlook/login")
 async def outlook_login(
-    redirect_uri: Optional[str] = Query("http://localhost:8000/auth/outlook/callback"),
+    redirect_uri: Optional[str] = Query("http://localhost:8000/api/triage/auth/outlook/callback"),
     client_id: Optional[str] = Query(None),
     client_secret: Optional[str] = Query(None)
 ):
@@ -54,7 +95,9 @@ async def outlook_login(
             client_secret = client_secret or env_vars.get("AZURE_CLIENT_SECRET")
             tenant_id = env_vars.get("AZURE_TENANT_ID", "common")
         else:
-            tenant_id = "common"
+            # Even when creds are passed as query params, prefer the tenant from settings
+            from src.config import settings
+            tenant_id = settings.AZURE_TENANT_ID or "common"
         
         if not client_id or not client_secret:
             raise HTTPException(
@@ -62,8 +105,8 @@ async def outlook_login(
                 detail="Azure AD credentials not provided. Set AZURE_CLIENT_ID and AZURE_CLIENT_SECRET in .env"
             )
         
-        # Initialize client
-        outlook_client = initialize_outlook_client(client_id, client_secret, tenant_id)
+        # Initialize or reuse client
+        outlook_client = _ensure_outlook_client(client_id, client_secret, tenant_id)
         
         # Generate auth URL
         auth_url = outlook_client.get_auth_url(redirect_uri)
@@ -82,8 +125,77 @@ async def outlook_login(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/auth/outlook/device/start")
+async def outlook_device_start(
+    client_id: Optional[str] = Query(None),
+    client_secret: Optional[str] = Query(None),
+    tenant_id: Optional[str] = Query(None),
+):
+    """Start Microsoft device-code login flow."""
+    try:
+        client = _ensure_outlook_client(client_id, client_secret, tenant_id)
+        payload = await client.start_device_code_flow()
+        return {
+            "success": True,
+            "user_code": payload.get("user_code"),
+            "verification_uri": payload.get("verification_uri"),
+            "verification_uri_complete": payload.get("verification_uri_complete"),
+            "expires_in": payload.get("expires_in"),
+            "interval": payload.get("interval"),
+            "message": payload.get("message"),
+        }
+    except Exception as e:
+        logger.error(f"Error starting device login: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/auth/outlook/device/complete")
+async def outlook_device_complete(
+    timeout_seconds: int = Query(180, ge=30, le=600),
+    client_id: Optional[str] = Query(None),
+    client_secret: Optional[str] = Query(None),
+    tenant_id: Optional[str] = Query(None),
+):
+    """Complete device-code login by polling token endpoint."""
+    try:
+        previous_device_payload = None
+        try:
+            previous_client = get_outlook_client()
+            previous_device_payload = previous_client.device_code_payload
+        except Exception:
+            previous_client = None
+
+        # If explicit credentials are provided at completion time, reinitialize client
+        # with those credentials, but preserve previously issued device code payload.
+        if client_id or client_secret or tenant_id:
+            client = _ensure_outlook_client(client_id, client_secret, tenant_id)
+            if previous_device_payload and not client.device_code_payload:
+                client.device_code_payload = previous_device_payload
+        else:
+            client = _ensure_outlook_client()
+
+        if not client.client_secret:
+            raise HTTPException(
+                status_code=400,
+                detail="Device code completion requires AZURE_CLIENT_SECRET for this app registration. Provide client_secret or set AZURE_CLIENT_SECRET in .env."
+            )
+
+        result = await client.complete_device_code_flow(timeout_seconds=timeout_seconds)
+        return {
+            "success": True,
+            "message": "Device login completed successfully",
+            "expires_in": result.get("expires_in"),
+        }
+    except Exception as e:
+        logger.error(f"Error completing device login: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.post("/auth/outlook/callback")
-async def outlook_callback(code: str = Query(...)):
+async def outlook_callback(
+    code: str = Query(...),
+    redirect_uri: Optional[str] = Query(None)
+):
     """
     Handle Outlook OAuth callback
     
@@ -94,8 +206,7 @@ async def outlook_callback(code: str = Query(...)):
         Token information and confirmation
     """
     try:
-        outlook_client = get_outlook_client()
-        redirect_uri = "http://localhost:8000/auth/outlook/callback"
+        outlook_client = _ensure_outlook_client()
         
         # Exchange code for token
         token_result = await outlook_client.get_access_token(code, redirect_uri)
@@ -112,6 +223,62 @@ async def outlook_callback(code: str = Query(...)):
     except Exception as e:
         logger.error(f"Error in Outlook callback: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/auth/outlook/callback", response_class=HTMLResponse)
+async def outlook_callback_browser(
+    code: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+    error_description: Optional[str] = Query(None),
+):
+    """
+    Browser-friendly Outlook OAuth callback handler.
+
+    This endpoint is intended as the Azure redirect URI and performs token exchange directly.
+    """
+    try:
+        if error:
+            return HTMLResponse(
+                content=f"""
+                <html><body style='font-family:Segoe UI;padding:24px;'>
+                <h2>Outlook Login Failed</h2>
+                <p><b>Error:</b> {error}</p>
+                <p>{error_description or ''}</p>
+                <p>Return to the Streamlit app and retry with the correct redirect URI registered in Azure.</p>
+                </body></html>
+                """,
+                status_code=400,
+            )
+
+        if not code:
+            return HTMLResponse(
+                content="<html><body style='font-family:Segoe UI;padding:24px;'><h2>Missing authorization code</h2><p>No code was provided in callback URL.</p></body></html>",
+                status_code=400,
+            )
+
+        outlook_client = get_outlook_client()
+        await outlook_client.get_access_token(code)
+
+        return HTMLResponse(
+            content="""
+            <html><body style='font-family:Segoe UI;padding:24px;'>
+            <h2>Outlook Connected Successfully</h2>
+            <p>You can now return to the Streamlit dashboard and click <b>Check Outlook Status</b> or <b>Refresh Inbox</b>.</p>
+            </body></html>
+            """,
+            status_code=200,
+        )
+    except Exception as e:
+        logger.error(f"Error in browser callback: {str(e)}")
+        return HTMLResponse(
+            content=f"""
+            <html><body style='font-family:Segoe UI;padding:24px;'>
+            <h2>Outlook Callback Error</h2>
+            <p>{str(e)}</p>
+            </body></html>
+            """,
+            status_code=500,
+        )
 
 
 @router.get("/outlook/fetch-emails")
@@ -132,7 +299,7 @@ async def fetch_outlook_emails(
         List of fetched emails
     """
     try:
-        outlook_client = get_outlook_client()
+        outlook_client = _ensure_outlook_client()
         
         logger.info(f"Fetching {limit} emails from Outlook (unread_only={unread_only})")
         
@@ -152,15 +319,29 @@ async def fetch_outlook_emails(
                     "email_id": email.email_id,
                     "subject": email.subject,
                     "sender": email.sender_email,
-                    "received": email.received_date.isoformat()
+                    "sender_name": email.sender_name,
+                    "received": email.received_date.isoformat(),
+                    "is_unread": email.is_unread,
+                    "has_attachments": email.has_attachments,
+                    "attachment_names": email.attachment_names,
+                    "body_text": email.body_text,
+                    "body_preview": _build_body_preview(email.body_html, email.body_text)
                 }
                 for email in emails
             ]
         }
         
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Error fetching Outlook emails: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/outlook/status")
+async def outlook_status():
+    """Return current Outlook client/token status for UI diagnostics."""
+    return get_outlook_status()
 
 
 @router.post("/outlook/fetch-and-process")
@@ -315,6 +496,43 @@ async def process_email(email: RawEmail, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=500, detail=f"Email processing failed: {str(e)}")
 
 
+@router.post("/process-email-trace", response_model=dict)
+async def process_email_trace(email: RawEmail, background_tasks: BackgroundTasks):
+    """
+    Process a single email and return detailed stage-wise trace for UI demos.
+
+    Args:
+        email: RawEmail object with email content
+        background_tasks: For async audit logging
+
+    Returns:
+        Dict containing trace stages and final triage result
+    """
+    try:
+        logger.info(f"Received email {email.email_id} for traced processing")
+
+        trace_result = triage_orchestrator.process_email_with_trace(email)
+        final_result = trace_result.get("result", {})
+
+        if final_result.get("email_id"):
+            triage_results[final_result["email_id"]] = final_result
+
+        # Audit using the final model payload where possible
+        try:
+            if final_result:
+                triage_model = TriageResult(**final_result)
+                background_tasks.add_task(audit_log_result, triage_model)
+        except Exception as audit_err:
+            logger.warning(f"Trace audit model conversion failed: {str(audit_err)}")
+
+        logger.info(f"Successfully traced email {email.email_id}")
+        return trace_result
+
+    except Exception as e:
+        logger.error(f"Error processing traced email: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Traced email processing failed: {str(e)}")
+
+
 @router.get("/result/{email_id}", response_model=dict)
 async def get_triage_result(email_id: str):
     """
@@ -425,6 +643,42 @@ async def get_stats():
     }
 
 
+@router.post("/demo/bootstrap")
+async def bootstrap_demo_data():
+    """
+    Load sample compliance documents for demo environments.
+
+    Returns:
+        Summary of documents and vectors loaded
+    """
+    try:
+        from tests.sample_data import get_compliance_documents
+
+        docs = get_compliance_documents()
+        compliance_rag.ingest_documents(docs)
+
+        vector_count = compliance_rag.vector_db.index.ntotal if compliance_rag.vector_db.index else 0
+        retrieval_mode = "vector+fallback" if vector_count > 0 else "fallback-only"
+
+        return {
+            "success": True,
+            "message": "Demo compliance documents loaded",
+            "documents_loaded": len(docs),
+            "vector_count": vector_count,
+            "retrieval_mode": retrieval_mode,
+        }
+    except Exception as e:
+        logger.error(f"Failed to bootstrap demo data: {str(e)}")
+        return {
+            "success": False,
+            "message": "Demo bootstrap encountered an issue; system can still run with available data.",
+            "error": str(e),
+            "documents_loaded": len(compliance_rag.raw_documents) if hasattr(compliance_rag, "raw_documents") else 0,
+            "vector_count": compliance_rag.vector_db.index.ntotal if compliance_rag.vector_db.index else 0,
+            "retrieval_mode": "fallback-only",
+        }
+
+
 @router.post("/batch-process")
 async def batch_process_emails(emails: List[RawEmail], background_tasks: BackgroundTasks):
     """
@@ -484,6 +738,19 @@ def extract_text_from_docx(docx_bytes):
     except Exception as e:
         logger.error(f"Error extracting DOCX: {str(e)}")
         raise
+
+
+def _build_body_preview(body_html: Optional[str], body_text: Optional[str], max_chars: int = 240) -> str:
+    """Build a short plain-text preview for inbox display."""
+    text = body_text or ""
+    if not text and body_html:
+        text = re.sub(r"<[^>]+>", " ", body_html)
+
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) <= max_chars:
+        return text
+
+    return text[:max_chars].rstrip() + "..."
 
 
 def audit_log_result(result: TriageResult):
